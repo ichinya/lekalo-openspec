@@ -18,4 +18,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          cache-on-failure: false
       - run: cargo test --locked
