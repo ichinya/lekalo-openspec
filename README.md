@@ -22,4 +22,8 @@ cargo install --locked --path . --root /your/tools
 
 Добавьте `/your/tools/bin` в PATH, укажите `services.requirements` (`command: ["lekalo-openspec"]` в JSON или блочной последовательностью YAML) в `lekalo.yaml` и выполните `lekalo runtime lock`. Процесс реализует `describe` и `requirements.snapshot` в оболочке `lekalo/runtime/v1`. Ядро не компилирует этот пакет и не содержит его копии. [Схемы и ограничения](https://github.com/ichinya/lekalo/blob/main/docs/external-services.md). Сборка использует `debug=0`, `incremental=false`.
 
+В ответе `state: read` поставщик запрашивает до 256 разных путей за раунд.
+Независимые чтения объединяются в один запрос. Поставщик формирует
+итоговый снимок после получения всех необходимых ответов.
+
 После установки бинарника в PATH можно указать `gh/ichinya/lekalo-openspec` в services. При lock ядро сверяет идентичность и версию исполняемого сервиса с Git-манифестом.

@@ -354,11 +354,20 @@ fn load(fs: &dyn Source, decl: &ProviderDecl) -> Result<Snapshot, TreeError> {
     if changes.len() > version::MAX_CHANGES {
         return Err(TreeError::Bound("changes-over-limit"));
     }
+    // Keep walking independent paths when a host read is pending. The
+    // partial state of this pass must never become a resolved snapshot.
+    let mut pending = false;
     let mut capabilities = BTreeSet::new();
     let mut state = State::default();
     for (capability, path) in &specs {
         capabilities.insert(capability.clone());
-        let document = parse_document(fs, path, false)?;
+        let document = match parse_document(fs, path, false) {
+            Err(TreeError::Pending) => {
+                pending = true;
+                continue;
+            }
+            result => result?,
+        };
         for (block, _) in document.blocks {
             state.register(&block);
             let key = block.key();
@@ -380,14 +389,28 @@ fn load(fs: &dyn Source, decl: &ProviderDecl) -> Result<Snapshot, TreeError> {
     for change in &changes {
         let deltas = match read_capabilities(fs, &format!("{changes_dir}/{change}/specs")) {
             Ok(deltas) => deltas,
+            Err(TreeError::Pending) => {
+                pending = true;
+                continue;
+            }
             Err(TreeError::Missing) => continue,
             Err(error) => return Err(error),
         };
         for (capability, path) in deltas {
             capabilities.insert(capability);
-            state.apply_document(parse_document(fs, &path, true)?, change, &path);
+            let document = match parse_document(fs, &path, true) {
+                Err(TreeError::Pending) => {
+                    pending = true;
+                    continue;
+                }
+                result => result?,
+            };
+            state.apply_document(document, change, &path);
             check_bounds(&state, &capabilities)?;
         }
+    }
+    if pending {
+        return Err(TreeError::Pending);
     }
     let mut entries: Vec<_> = state.effective.into_values().collect();
     entries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -719,6 +742,7 @@ fn is_capability(text: &str) -> bool {
 
 /// Why one provider tree could not be read.
 enum TreeError {
+    Pending,
     Absent,
     Bound(&'static str),
     /// The root or a capability directory does not exist.
@@ -738,6 +762,7 @@ enum TreeError {
 impl TreeError {
     fn of(error: ReadError) -> Self {
         match error {
+            ReadError::Pending => Self::Pending,
             ReadError::NotFound => Self::Missing,
             ReadError::Limit => Self::Limit,
             ReadError::Io => Self::Io,
@@ -749,7 +774,7 @@ impl TreeError {
             Self::Absent => Loaded::Absent,
             Self::Bound(detail) => Loaded::Invalid(detail),
             Self::Missing => Loaded::Invalid("tree-missing"),
-            Self::Io => Loaded::Invalid("tree-unreadable"),
+            Self::Pending | Self::Io => Loaded::Invalid("tree-unreadable"),
             Self::Limit => Loaded::Invalid("tree-over-limit"),
             Self::Shape => Loaded::Invalid("tree-shape"),
             Self::DuplicateSection => Loaded::Invalid("duplicate-operation-section"),

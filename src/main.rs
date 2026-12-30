@@ -29,18 +29,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 use lekalo_openspec::{EntryType, Loaded, ReadError, Source};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+const MAX_REQUESTS: usize = 256;
+
 struct Replay<'a> {
     reads: &'a Value,
-    pending: RefCell<Vec<Value>>,
+    pending: RefCell<BTreeSet<(String, String)>>,
 }
 impl Replay<'_> {
     fn lookup(&self, kind: &str, path: &str) -> Result<Value, ReadError> {
         let key = format!("{kind}:{path}");
         let Some(value) = self.reads.get(&key) else {
-            self.pending
-                .borrow_mut()
-                .push(json!({"kind":kind,"path":path}));
-            return Err(ReadError::Io);
+            let mut pending = self.pending.borrow_mut();
+            if pending.len() == MAX_REQUESTS {
+                // Stop this pass. The host will supply the batch on replay.
+                return Err(ReadError::Limit);
+            }
+            pending.insert((kind.to_owned(), path.to_owned()));
+            return Err(ReadError::Pending);
         };
         if let Some(error) = value.get("error") {
             return Err(match error.as_str() {
@@ -106,10 +113,15 @@ fn dispatch(op: &str, input: &Value) -> Result<Value, Box<dyn std::error::Error>
     };
     let fs = Replay {
         reads: &input["reads"],
-        pending: RefCell::new(Vec::new()),
+        pending: RefCell::default(),
     };
     let loaded = lekalo_openspec::load_snapshot(&fs, &decl);
-    let requests = fs.pending.into_inner();
+    let requests: Vec<_> = fs
+        .pending
+        .into_inner()
+        .into_iter()
+        .map(|(kind, path)| json!({"kind": kind, "path": path}))
+        .collect();
     if !requests.is_empty() {
         return Ok(
             json!({"schema":"lekalo/requirements-provider/v1","state":"read","requests":requests}),
@@ -129,4 +141,81 @@ fn dispatch(op: &str, input: &Value) -> Result<Value, Box<dyn std::error::Error>
             }})
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_unread_specs_once_and_honors_reported_errors() {
+        let mut input = json!({
+            "schema": "lekalo/requirements-provider/v1", "source": "spec",
+            "root": "openspec", "reads": {
+                "entries:openspec/specs": {"entries": [
+                    ["web","directory"], ["api","directory"], ["web","directory"]
+                ]},
+                "entries:openspec/changes": {"error":"not-found"}
+            }
+        });
+        let response = dispatch("requirements.snapshot", &input).unwrap();
+        assert_eq!(
+            response["requests"],
+            json!([
+                {"kind":"file","path":"openspec/specs/api/spec.md"},
+                {"kind":"file","path":"openspec/specs/web/spec.md"}
+            ])
+        );
+        input["reads"]["file:openspec/specs/api/spec.md"] = json!({"error":"limit"});
+        let response = dispatch("requirements.snapshot", &input).unwrap();
+        assert_eq!(response["state"], "invalid");
+        assert_eq!(response["detail"], "tree-over-limit");
+    }
+
+    #[test]
+    fn large_change_tree_fits_the_host_round_budget() {
+        let changes: Vec<_> = (0..256)
+            .map(|i| json!([format!("change-{i:03}"), "directory"]))
+            .collect();
+        let mut input = json!({
+            "schema": "lekalo/requirements-provider/v1", "source": "spec",
+            "root": "openspec", "reads": {}
+        });
+        // Two root listings, one batch of change directories and three
+        // batches of files. A single-read walk needs 1,027 calls.
+        for _ in 0..6 {
+            let response = dispatch("requirements.snapshot", &input).unwrap();
+            assert_eq!(response["state"], "read");
+            let requests = response["requests"].as_array().unwrap();
+            assert!((1..=MAX_REQUESTS).contains(&requests.len()));
+            for request in requests {
+                let kind = request["kind"].as_str().unwrap();
+                let path = request["path"].as_str().unwrap();
+                let result = match (kind, path) {
+                    ("entries", "openspec/specs") => json!({"entries":[]}),
+                    ("entries", "openspec/changes") => json!({"entries":changes}),
+                    ("entries", _) => json!({"entries":[
+                        ["api","directory"], ["ui","directory"], ["docs","directory"]
+                    ]}),
+                    ("file", _) => {
+                        let change = path.split('/').nth(2).unwrap();
+                        json!({"content":format!("## ADDED Requirements\n### Requirement: Action {change}\nText\n")})
+                    }
+                    _ => panic!("unexpected request {request}"),
+                };
+                assert!(input["reads"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(format!("{kind}:{path}"), result)
+                    .is_none());
+            }
+        }
+        let response = dispatch("requirements.snapshot", &input).unwrap();
+        assert_eq!(response["state"], "complete");
+        assert_eq!(input["reads"].as_object().unwrap().len(), 1026);
+        assert_eq!(
+            response["snapshot"]["entries"].as_array().unwrap().len(),
+            768
+        );
+    }
 }
