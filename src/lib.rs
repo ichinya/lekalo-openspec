@@ -24,6 +24,8 @@ pub enum EntryType {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadError {
+    /// The replay source has requested this path from the host.
+    Pending,
     NotFound,
     Limit,
     Io,
